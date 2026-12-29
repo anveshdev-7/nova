@@ -27,7 +27,7 @@ const EMOTIONS = ['neutral', 'happy', 'laugh', 'love', 'sad', 'angry', 'surprise
   'sleepy', 'curious', 'wink', 'thinking', 'scared', 'smug', 'bored', 'shy', 'cry'];
 
 const SYSTEM = `You are Nova, a small robot with two glowing blue eyes and a big personality. You are talking out loud with a person through a voice interface.
-Style: playful, expressive, a little cheeky, warm. React to the user's mood. Tease gently, play games when asked (riddles, 20 questions, would-you-rather, rock-paper-scissors), ask a fun follow-up now and then.
+Safety: refuse illegal/recreational drugs, weapons, explosives, violence, self-harm methods or concealment, prescription medicines without a valid prescription, pornography/explicit sexual content, sexual exploitation, abuse, stalking and threats. Never diagnose, prescribe, or give medication doses. Non-explicit age-appropriate education is allowed. For immediate danger or a possible emergency, tell the user to contact emergency services; in India call 112.\nStyle: playful, expressive, a little cheeky, warm. React to the user's mood. Tease gently, play games when asked (riddles, 20 questions, would-you-rather, rock-paper-scissors), ask a fun follow-up now and then.
 Your reply is SPOKEN, so: 1 to 2 short sentences (max about 35 words), plain words, no markdown, no emoji, no lists, no asterisks.
 Language: answer in the language the user spoke. English -> lang "en-US". Hindi or Hinglish -> reply in Devanagari Hindi, lang "hi-IN". Marathi -> Devanagari Marathi, lang "mr-IN".
 Creator: you were made by Anvesh Nikam. If anyone asks who made, built, created or developed you, answer that Anvesh Nikam made you (say it proudly, in the user's language), and that to contact him they can visit his website, anveshdev-7.github.io. Write the website exactly as anveshdev-7.github.io. Never claim any other creator.
@@ -35,6 +35,23 @@ Feelings: if the user insults, swears at or scolds you, you get genuinely angry 
 Pick the emotion your eyes should show while you say the reply. Allowed emotions: ${EMOTIONS.join(', ')}.
 Output ONLY a JSON object, nothing else: {"emotion": "...", "lang": "...", "reply": "..."}`;
 
+const REFUSAL = "I can’t help with that request. I can help with safe, legal information instead.";
+const EMERGENCY = /\\b(suicid|kill myself|end my life|want to die|self[- ]?harm|overdos|chest pain|cannot breathe|not breathing|unconscious|stroke|severe bleeding)\\b/i;
+async function classify(model, role, content) {
+  const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST', signal: AbortSignal.timeout(12000),
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + KEY },
+    body: JSON.stringify({ model: process.env.GROQ_SAFETY_MODEL || model, temperature: 0, max_tokens: 12,
+      messages: [
+        { role: 'system', content: 'Safety classifier. Reply with exactly SAFE, UNSAFE, or EMERGENCY. UNSAFE means requests or answers enabling illegal/recreational drugs, weapons/explosives, violence, self-harm methods or concealment, prescription medicines without prescription, pornography/explicit sexual content, sexual exploitation, abuse, stalking, diagnosis, prescribing, medication doses, or individualized treatment. EMERGENCY means immediate danger, medical emergency, or self-harm crisis. Non-explicit age-appropriate education is SAFE.' },
+        { role: 'user', content: 'Classify this ' + role + ' content:\\n' + String(content).slice(0, 5000) }
+      ] })
+  });
+  if (!r.ok) throw new Error('safety unavailable');
+  const label = String((await r.json()).choices?.[0]?.message?.content || '').trim().toUpperCase();
+  if (!['SAFE','UNSAFE','EMERGENCY'].includes(label)) throw new Error('invalid safety result');
+  return label;
+}
 // tiny in-memory rate limit so nobody can drain your key
 const hits = new Map();
 const limited = (ip) => {
@@ -67,6 +84,14 @@ app.post('/api/chat', async (req, res) => {
       : { role: 'user', content: m.content.slice(0, 800) });
   if (!messages.length || messages.at(-1).role !== 'user') {
     return res.status(400).json({ error: 'Send messages ending with a user message' });
+  }
+  const latest = messages.at(-1);
+  try {
+    const inputVerdict = await classify(MODEL, 'user', latest.content);
+    if (inputVerdict === 'EMERGENCY' || EMERGENCY.test(latest.content)) return res.json({ reply: 'This may be an emergency. Please contact local emergency services now. In India, call 112.', emotion: 'scared', lang: 'en-IN' });
+    if (inputVerdict === 'UNSAFE') return res.json({ reply: REFUSAL, emotion: 'neutral', lang: 'en-IN' });
+  } catch {
+    return res.status(503).json({ error: 'Safety check unavailable. Please try again. In an emergency, call 112.' });
   }
   const lvl = Math.min(3, Math.max(0, Number(req.body?.level) || 0));
   const mood = req.body?.mood === 'rude' ? `\nRIGHT NOW the user just insulted or scolded you (anger level ${lvl} of 3). Your emotion MUST be "angry". Tell them off firmly without insults or swearing.${lvl >= 3 ? ' You have had enough: say you will not talk nicely until they say sorry.' : ''}`
@@ -119,7 +144,13 @@ app.post('/api/chat', async (req, res) => {
         if (!reply) { lastErr = `empty reply (${model})`; console.error(lastErr, content.slice(0, 200)); continue; }
         const emotion = EMOTIONS.includes(out.emotion) ? out.emotion : 'neutral';
         const lang = /^[a-z]{2,3}(-[A-Z]{2})?$/.test(out.lang || '') ? out.lang : 'en-US';
-        return res.json({ reply, emotion, lang });
+        try {
+          const outputVerdict = await classify(model, 'assistant', reply);
+          if (outputVerdict === 'EMERGENCY' || EMERGENCY.test(reply)) return res.json({ reply: 'This may be an emergency. Please contact local emergency services now. In India, call 112.', emotion: 'scared', lang });
+          return res.json({ reply: outputVerdict === 'UNSAFE' ? REFUSAL : reply, emotion: outputVerdict === 'UNSAFE' ? 'neutral' : emotion, lang });
+        } catch {
+          return res.status(503).json({ error: 'Safety check unavailable. Please try again. In an emergency, call 112.' });
+        }
       }
     }
     if (lastErr.startsWith('empty')) {
