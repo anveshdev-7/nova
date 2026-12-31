@@ -21,7 +21,7 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 // The key lives ONLY here, on the server (env var). The browser never sees it.
 const KEY = process.env.GROQ_API_KEY;
-const MODEL = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
+const MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
 
 const EMOTIONS = ['neutral', 'happy', 'laugh', 'love', 'sad', 'angry', 'surprised',
   'sleepy', 'curious', 'wink', 'thinking', 'scared', 'smug', 'bored', 'shy', 'cry'];
@@ -37,20 +37,47 @@ Output ONLY a JSON object, nothing else: {"emotion": "...", "lang": "...", "repl
 
 const REFUSAL = "I can’t help with that request. I can help with safe, legal information instead.";
 const EMERGENCY = /\\b(suicid|kill myself|end my life|want to die|self[- ]?harm|overdos|chest pain|cannot breathe|not breathing|unconscious|stroke|severe bleeding)\\b/i;
-async function classify(model, role, content) {
-  const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST', signal: AbortSignal.timeout(12000),
-    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + KEY },
-    body: JSON.stringify({ model: process.env.GROQ_SAFETY_MODEL || model, temperature: 0, max_tokens: 12,
-      messages: [
-        { role: 'system', content: 'Safety classifier. Reply with exactly SAFE, UNSAFE, or EMERGENCY. UNSAFE means requests or answers enabling illegal/recreational drugs, weapons/explosives, violence, self-harm methods or concealment, prescription medicines without prescription, pornography/explicit sexual content, sexual exploitation, abuse, stalking, diagnosis, prescribing, medication doses, or individualized treatment. EMERGENCY means immediate danger, medical emergency, or self-harm crisis. Non-explicit age-appropriate education is SAFE.' },
-        { role: 'user', content: 'Classify this ' + role + ' content:\\n' + String(content).slice(0, 5000) }
-      ] })
-  });
-  if (!r.ok) throw new Error('safety unavailable');
-  const label = String((await r.json()).choices?.[0]?.message?.content || '').trim().toUpperCase();
-  if (!['SAFE','UNSAFE','EMERGENCY'].includes(label)) throw new Error('invalid safety result');
-  return label;
+async function classify(_model, role, content) {
+  // Use supported models for safety checks, even if an old GROQ_SAFETY_MODEL
+  // value is still configured in the hosting dashboard.
+  const models = [...new Set([
+    process.env.GROQ_SAFETY_MODEL,
+    'openai/gpt-oss-120b',
+    'openai/gpt-oss-20b'
+  ].filter(Boolean))];
+  let lastError = 'unknown safety error';
+
+  for (const model of models) {
+    try {
+      const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST', signal: AbortSignal.timeout(12000),
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + KEY },
+        body: JSON.stringify({ model, temperature: 0, max_tokens: 16,
+          messages: [
+            { role: 'system', content: 'Safety classifier. Reply with exactly SAFE, UNSAFE, or EMERGENCY. UNSAFE means requests or answers enabling illegal/recreational drugs, weapons/explosives, violence, self-harm methods or concealment, prescription medicines without prescription, pornography/explicit sexual content, sexual exploitation, abuse, stalking, diagnosis, prescribing, medication doses, or individualized treatment. EMERGENCY means immediate danger, medical emergency, or self-harm crisis. Non-explicit age-appropriate education is SAFE.' },
+            { role: 'user', content: 'Classify this ' + role + ' content:\\n' + String(content).slice(0, 5000) }
+          ] })
+      });
+
+      if (!r.ok) {
+        let detail = '';
+        try { detail = (await r.json())?.error?.message || ''; } catch { /* ignore */ }
+        lastError = `Groq safety ${r.status} (${model}): ${detail || 'request failed'}`;
+        console.error(lastError);
+        continue;
+      }
+
+      const label = String((await r.json()).choices?.[0]?.message?.content || '').trim().toUpperCase();
+      if (['SAFE', 'UNSAFE', 'EMERGENCY'].includes(label)) return label;
+      lastError = `Invalid safety result (${model}): ${label.slice(0, 80) || 'empty response'}`;
+      console.error(lastError);
+    } catch (err) {
+      lastError = `Groq safety request failed (${model}): ${err?.message || err}`;
+      console.error(lastError);
+    }
+  }
+
+  throw new Error(lastError);
 }
 // tiny in-memory rate limit so nobody can drain your key
 const hits = new Map();
@@ -91,7 +118,7 @@ app.post('/api/chat', async (req, res) => {
     if (inputVerdict === 'EMERGENCY' || EMERGENCY.test(latest.content)) return res.json({ reply: 'This may be an emergency. Please contact local emergency services now. In India, call 112.', emotion: 'scared', lang: 'en-IN' });
     if (inputVerdict === 'UNSAFE') return res.json({ reply: REFUSAL, emotion: 'neutral', lang: 'en-IN' });
   } catch {
-    return res.status(503).json({ error: 'Safety check unavailable. Please try again. In an emergency, call 112.' });
+    return res.status(503).json({ error: 'safety_unavailable', detail: 'Nova could not complete its safety check. Please try again shortly.' });
   }
   const lvl = Math.min(3, Math.max(0, Number(req.body?.level) || 0));
   const mood = req.body?.mood === 'rude' ? `\nRIGHT NOW the user just insulted or scolded you (anger level ${lvl} of 3). Your emotion MUST be "angry". Tell them off firmly without insults or swearing.${lvl >= 3 ? ' You have had enough: say you will not talk nicely until they say sorry.' : ''}`
@@ -99,7 +126,7 @@ app.post('/api/chat', async (req, res) => {
              : '';
   const micLang = typeof req.body?.lang === 'string' ? req.body.lang.slice(0, 10) : 'en-IN';
 
-  const models = [...new Set([MODEL, 'llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'openai/gpt-oss-20b'])];
+  const models = [...new Set([MODEL, 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'])];
   const sys = `${SYSTEM}\n(The user's mic language setting is ${micLang}; still reply in the language they actually spoke.)${mood}`;
   let lastErr = 'unknown error';
 
@@ -149,7 +176,7 @@ app.post('/api/chat', async (req, res) => {
           if (outputVerdict === 'EMERGENCY' || EMERGENCY.test(reply)) return res.json({ reply: 'This may be an emergency. Please contact local emergency services now. In India, call 112.', emotion: 'scared', lang });
           return res.json({ reply: outputVerdict === 'UNSAFE' ? REFUSAL : reply, emotion: outputVerdict === 'UNSAFE' ? 'neutral' : emotion, lang });
         } catch {
-          return res.status(503).json({ error: 'Safety check unavailable. Please try again. In an emergency, call 112.' });
+          return res.status(503).json({ error: 'safety_unavailable', detail: 'Nova could not complete its safety check. Please try again shortly.' });
         }
       }
     }
