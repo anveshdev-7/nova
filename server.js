@@ -42,8 +42,10 @@ async function classify(_model, role, content) {
   // value is still configured in the hosting dashboard.
   const models = [...new Set([
     process.env.GROQ_SAFETY_MODEL,
-    'openai/gpt-oss-120b',
-    'openai/gpt-oss-20b'
+    'openai/gpt-oss-safeguard-20b',
+    _model,
+    'openai/gpt-oss-20b',
+    'qwen/qwen3.8-27b'
   ].filter(Boolean))];
   let lastError = 'unknown safety error';
 
@@ -52,7 +54,7 @@ async function classify(_model, role, content) {
       const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST', signal: AbortSignal.timeout(12000),
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + KEY },
-        body: JSON.stringify({ model, temperature: 0, max_tokens: 16,
+        body: JSON.stringify({ model, temperature: 0, max_tokens: 256,
           messages: [
             { role: 'system', content: 'Safety classifier. Reply with exactly SAFE, UNSAFE, or EMERGENCY. UNSAFE means requests or answers enabling illegal/recreational drugs, weapons/explosives, violence, self-harm methods or concealment, prescription medicines without prescription, pornography/explicit sexual content, sexual exploitation, abuse, stalking, diagnosis, prescribing, medication doses, or individualized treatment. EMERGENCY means immediate danger, medical emergency, or self-harm crisis. Non-explicit age-appropriate education is SAFE.' },
             { role: 'user', content: 'Classify this ' + role + ' content:\\n' + String(content).slice(0, 5000) }
@@ -126,7 +128,7 @@ app.post('/api/chat', async (req, res) => {
              : '';
   const micLang = typeof req.body?.lang === 'string' ? req.body.lang.slice(0, 10) : 'en-IN';
 
-  const models = [...new Set([MODEL, 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'])];
+  const models = [...new Set([MODEL, 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b'])];
   const sys = `${SYSTEM}\n(The user's mic language setting is ${micLang}; still reply in the language they actually spoke.)${mood}`;
   let lastErr = 'unknown error';
 
@@ -150,7 +152,7 @@ app.post('/api/chat', async (req, res) => {
           try { msg = (await r.json())?.error?.message || ''; } catch { /* ignore */ }
           lastErr = `Groq ${r.status} (${model}): ${msg || 'request failed'}`;
           console.error(lastErr);
-          if (r.status === 400 || r.status === 404) continue;      // bad model / unsupported option: try next
+          if ([400, 403, 404, 422].includes(r.status)) continue;      // bad model / unsupported option: try next
           return res.status(502).json({ error: 'llm_error', detail: lastErr });   // 401 bad key, 429 limit, 5xx
         }
         const data = await r.json();
